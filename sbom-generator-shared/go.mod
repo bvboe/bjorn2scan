@@ -1,5 +1,5 @@
 module github.com/bvboe/bjorn2scan/sbom-generator-shared
 
-go 1.27.4
+go 1.27.5
 
 // Zero external dependencies - stdlib only
