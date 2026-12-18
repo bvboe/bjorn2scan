@@ -450,6 +450,7 @@ func main() {
 
 		// Get hostname for node name
 		hostname, err := os.Hostname()
+		hostnameResolved := err == nil
 		if err != nil {
 			hostname = "localhost"
 		}
@@ -494,6 +495,33 @@ func main() {
 			}
 
 			logging.For(logging.ComponentNodes).Info("host node registered", "hostname", hostname, "os_release", nodeInfo.OSRelease, "arch", nodeInfo.Architecture)
+
+			// An agent tracks exactly one host, so any node row under a different
+			// name is an orphan left behind by a hostname change. Remove it along
+			// with its packages and vulnerabilities, otherwise it lingers in the
+			// console and keeps exporting metrics forever.
+			//
+			// Only safe when the hostname actually resolved - on the "localhost"
+			// fallback above we would delete the real node row.
+			//
+			// This must stay in the agent: "delete every node but one" is correct
+			// for a single-host agent and catastrophic on a cluster.
+			if hostnameResolved {
+				allNodes, err := db.GetAllNodes()
+				if err != nil {
+					logging.For(logging.ComponentNodes).Error("failed to list nodes for stale node cleanup", "error", err)
+				} else {
+					for _, n := range allNodes {
+						if n.Name == hostname {
+							continue
+						}
+						logging.For(logging.ComponentNodes).Warn("removing stale node left by a hostname change", "stale_node", n.Name, "current_hostname", hostname)
+						if err := db.RemoveNode(n.Name); err != nil {
+							logging.For(logging.ComponentNodes).Error("failed to remove stale node", "stale_node", n.Name, "error", err)
+						}
+					}
+				}
+			}
 
 			// Enqueue initial host scan
 			scanQueue.EnqueueHostScan(hostname)
