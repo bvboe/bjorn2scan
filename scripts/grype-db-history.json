@@ -2364,5 +2364,12 @@
     "built": "2026-12-20T06:18:31Z",
     "path": "vulnerability-db_v6.1.11_2026-12-20T00:17:58Z_1797747511.tar.zst",
     "checksum": "sha256:62f8dda9990be848d4a7898a1211bda0ec619322c5354802ef4ee1108de4f1a4"
+  },
+  {
+    "status": "active",
+    "schemaVersion": "v6.1.11",
+    "built": "2026-12-21T06:26:26Z",
+    "path": "vulnerability-db_v6.1.11_2026-12-21T00:21:05Z_1797834386.tar.zst",
+    "checksum": "sha256:c764ad6126cd795ff56473ebb9cfcf6dfcd7ba91ddd48ac04a0eefd5dce322f5"
   }
 ]
