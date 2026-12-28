@@ -47,6 +47,19 @@ func (m *Manager) GenerateSBOM(ctx context.Context, digest string) ([]byte, erro
 	return m.active.GenerateSBOM(ctx, digest)
 }
 
+// Healthy reports whether the active runtime can be reached right now,
+// reconnecting first if the daemon restarted under us.
+//
+// The health endpoint uses this so that a pod-scanner whose runtime
+// connection has died is visible to Kubernetes instead of reporting OK while
+// failing every SBOM request.
+func (m *Manager) Healthy() bool {
+	if m.active == nil {
+		return false
+	}
+	return m.active.EnsureAvailable()
+}
+
 // ActiveRuntime returns the name of the active runtime
 func (m *Manager) ActiveRuntime() string {
 	if m.active == nil {

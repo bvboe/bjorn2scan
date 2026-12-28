@@ -13,6 +13,11 @@ type RuntimeClient interface {
 	// IsAvailable checks if this runtime is accessible
 	IsAvailable() bool
 
+	// EnsureAvailable checks if this runtime is accessible, reconnecting
+	// first if the daemon restarted since we connected. Used by the health
+	// endpoint so a restarted daemon heals instead of being reported dead.
+	EnsureAvailable() bool
+
 	// Name returns the runtime name ("docker" or "containerd")
 	Name() string
 }

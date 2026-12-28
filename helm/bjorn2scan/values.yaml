@@ -256,12 +256,17 @@ podScanner:
       cpu: 100m      # Low baseline when idle
       memory: 256Mi
 
+  # /health pings the container runtime (and reconnects if it restarted), so it
+  # can take up to ~2s. timeoutSeconds must stay above that or the probe times
+  # out on a healthy pod — the default is 1s, which is too tight.
   livenessProbe:
     httpGet:
       path: /health
       port: 8080
     initialDelaySeconds: 5
     periodSeconds: 10
+    timeoutSeconds: 5
+    failureThreshold: 3
 
   readinessProbe:
     httpGet:
@@ -269,6 +274,8 @@ podScanner:
       port: 8080
     initialDelaySeconds: 5
     periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 3
 
   nodeSelector: {}
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/anchore/syft/syft"
@@ -86,7 +87,13 @@ func containsPlatformSuffix(name string) bool {
 }
 
 // ContainerDClient implements RuntimeClient for ContainerD daemon
+//
+// The containerd gRPC client does not recover on its own when the daemon
+// restarts: every later call fails with "connection refused" even though the
+// socket is healthy again. mu guards client and socketPath so reconnect can
+// swap in a fresh client while requests are in flight.
 type ContainerDClient struct {
+	mu         sync.Mutex
 	client     *containerd.Client
 	socketPath string
 }
@@ -118,22 +125,25 @@ func tryContainerdSocket(socketPath string) (*containerd.Client, error) {
 	return client, nil
 }
 
-// NewContainerDClient creates a new ContainerD runtime client
-// Auto-detects socket location for K3s, MicroK8s, and standard Kubernetes
-// Tries each socket and verifies the connection works
-func NewContainerDClient() *ContainerDClient {
+// candidateSocketPaths returns the socket paths to try, in order: the
+// CONTAINERD_SOCKET override first, then the known locations for K3s,
+// MicroK8s and standard Kubernetes.
+func candidateSocketPaths() []string {
 	var socketPaths []string
 
-	// Check environment variable override first
 	if envSocket := os.Getenv("CONTAINERD_SOCKET"); envSocket != "" {
 		log.Info("CONTAINERD_SOCKET environment variable set", "socket", envSocket)
 		socketPaths = append(socketPaths, envSocket)
 	}
 
-	// Add known socket locations
-	socketPaths = append(socketPaths, containerdSocketPaths...)
+	return append(socketPaths, containerdSocketPaths...)
+}
 
-	// Try each socket until we find one that works
+// dialContainerd tries each candidate socket until one yields a working client.
+// Returns the client and the socket it connected on.
+func dialContainerd() (*containerd.Client, string) {
+	socketPaths := candidateSocketPaths()
+
 	for _, socketPath := range socketPaths {
 		log.Debug("trying containerd socket", "socket", socketPath)
 		client, err := tryContainerdSocket(socketPath)
@@ -143,17 +153,34 @@ func NewContainerDClient() *ContainerDClient {
 		}
 
 		log.Info("successfully connected to containerd", "socket", socketPath)
-		return &ContainerDClient{client: client, socketPath: socketPath}
+		return client, socketPath
 	}
 
-	// No working socket found
 	log.Warn("failed to find any working containerd socket", "tried", socketPaths)
-	return &ContainerDClient{client: nil, socketPath: ""}
+	return nil, ""
 }
 
-// IsAvailable checks if ContainerD daemon is accessible
+// NewContainerDClient creates a new ContainerD runtime client
+// Auto-detects socket location for K3s, MicroK8s, and standard Kubernetes
+// Tries each socket and verifies the connection works
+func NewContainerDClient() *ContainerDClient {
+	client, socketPath := dialContainerd()
+	return &ContainerDClient{client: client, socketPath: socketPath}
+}
+
+// IsAvailable checks if ContainerD daemon is accessible.
+// It does not reconnect — use ensureConnected for that.
 func (c *ContainerDClient) IsAvailable() bool {
-	if c.client == nil {
+	c.mu.Lock()
+	client := c.client
+	c.mu.Unlock()
+
+	return pingContainerd(client)
+}
+
+// pingContainerd reports whether client can talk to the daemon right now.
+func pingContainerd(client *containerd.Client) bool {
+	if client == nil {
 		return false
 	}
 
@@ -161,7 +188,51 @@ func (c *ContainerDClient) IsAvailable() bool {
 	defer cancel()
 
 	// Try to get version to check connectivity
-	_, err := c.client.Version(ctx)
+	_, err := client.Version(ctx)
+	return err == nil
+}
+
+// ensureConnected returns a usable containerd client, rebuilding the cached one
+// if the daemon has restarted since we connected.
+//
+// This is the recovery path for a containerd restart. The cached gRPC client
+// keeps failing with "connection refused" forever once the daemon it dialled
+// goes away, which previously left pod-scanner serving 500s for every SBOM
+// request until the pod was restarted by hand. It also covers the case where
+// no socket was usable at startup: discovery runs again here.
+func (c *ContainerDClient) ensureConnected() (*containerd.Client, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if pingContainerd(c.client) {
+		return c.client, nil
+	}
+
+	if c.client != nil {
+		log.Warn("containerd connection is dead, reconnecting", "socket", c.socketPath)
+		if err := c.client.Close(); err != nil {
+			log.Debug("failed to close dead containerd client", "error", err)
+		}
+		c.client = nil
+	}
+
+	client, socketPath := dialContainerd()
+	if client == nil {
+		return nil, fmt.Errorf("containerd is not reachable on any known socket")
+	}
+
+	log.Info("reconnected to containerd", "socket", socketPath)
+	c.client = client
+	c.socketPath = socketPath
+
+	return client, nil
+}
+
+// EnsureAvailable reports whether containerd is reachable, rebuilding a dead
+// connection first. This is what makes a containerd restart self-healing
+// rather than a permanent 500 for every SBOM request.
+func (c *ContainerDClient) EnsureAvailable() bool {
+	_, err := c.ensureConnected()
 	return err == nil
 }
 
@@ -173,15 +244,18 @@ func (c *ContainerDClient) Name() string {
 // GenerateSBOM generates an SBOM for the given image digest
 // Uses OCI export to handle discard_unpacked_layers=true
 func (c *ContainerDClient) GenerateSBOM(ctx context.Context, digest string) ([]byte, error) {
-	if c.client == nil {
-		return nil, fmt.Errorf("ContainerD client not initialized")
+	// Reconnect if containerd restarted since we last talked to it, otherwise
+	// every request from here on would fail against a dead connection.
+	client, err := c.ensureConnected()
+	if err != nil {
+		return nil, err
 	}
 
 	// Use k8s.io namespace (Kubernetes uses this)
 	ctx = namespaces.WithNamespace(ctx, k8sNamespace)
 
 	// Find image by digest
-	imageService := c.client.ImageService()
+	imageService := client.ImageService()
 	images, err := imageService.List(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to list ContainerD images: %w", err)
@@ -253,7 +327,7 @@ func (c *ContainerDClient) GenerateSBOM(ctx context.Context, digest string) ([]b
 
 	// Use snapshot-based scanning to avoid export issues with discard_unpacked_layers=true
 	// This scans the actual unpacked filesystem from containerd's snapshots
-	img, err := c.client.GetImage(ctx, imageRef)
+	img, err := client.GetImage(ctx, imageRef)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get image %s: %w", imageRef, err)
 	}
@@ -282,7 +356,7 @@ func (c *ContainerDClient) GenerateSBOM(ctx context.Context, digest string) ([]b
 	chainID := computeChainID(diffIDs).String()
 	log.Debug("getting snapshot mounts", "chainID", chainID)
 
-	snapshotter := c.client.SnapshotService(snapshotterName)
+	snapshotter := client.SnapshotService(snapshotterName)
 
 	// Create a view snapshot to allow mounting
 	// View snapshots are read-only mounts of existing snapshots
@@ -350,7 +424,7 @@ func (c *ContainerDClient) GenerateSBOM(ctx context.Context, digest string) ([]b
 
 	// Get architecture from image config and inject into SBOM
 	// Since we scan a mounted directory, syft doesn't have access to image metadata
-	arch, os := c.getImagePlatform(ctx, img)
+	arch, os := c.getImagePlatform(ctx, client, img)
 	if arch != "" {
 		sbomBytes, err = injectPlatformIntoSBOM(sbomBytes, arch, os)
 		if err != nil {
@@ -369,8 +443,10 @@ func (c *ContainerDClient) GenerateSBOM(ctx context.Context, digest string) ([]b
 	return sbomBytes, nil
 }
 
-// getImagePlatform extracts architecture and OS from image config
-func (c *ContainerDClient) getImagePlatform(ctx context.Context, img containerd.Image) (arch, os string) {
+// getImagePlatform extracts architecture and OS from image config.
+// Takes the client from the caller so it shares the connection that
+// ensureConnected handed out, rather than re-reading the cached field.
+func (c *ContainerDClient) getImagePlatform(ctx context.Context, client *containerd.Client, img containerd.Image) (arch, os string) {
 	// Get the image config which contains platform info
 	configDesc, err := img.Config(ctx)
 	if err != nil {
@@ -379,7 +455,7 @@ func (c *ContainerDClient) getImagePlatform(ctx context.Context, img containerd.
 	}
 
 	// Read the config blob
-	contentStore := c.client.ContentStore()
+	contentStore := client.ContentStore()
 	configBlob, err := contentStore.ReaderAt(ctx, configDesc)
 	if err != nil {
 		log.Warn("failed to read config blob", "error", err)
@@ -436,6 +512,9 @@ func injectPlatformIntoSBOM(sbomBytes []byte, arch, os string) ([]byte, error) {
 
 // Close closes the ContainerD client
 func (c *ContainerDClient) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
 	if c.client != nil {
 		return c.client.Close()
 	}

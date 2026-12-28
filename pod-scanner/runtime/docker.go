@@ -41,6 +41,12 @@ func (d *DockerClient) IsAvailable() bool {
 	return err == nil
 }
 
+// EnsureAvailable reports whether Docker is reachable. The Docker SDK client
+// re-dials on demand, so unlike containerd there is nothing to rebuild here.
+func (d *DockerClient) EnsureAvailable() bool {
+	return d.IsAvailable()
+}
+
 // Name returns the runtime name
 func (d *DockerClient) Name() string {
 	return "docker"

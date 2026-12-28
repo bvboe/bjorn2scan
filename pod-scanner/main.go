@@ -56,11 +56,28 @@ type InfoResponse struct {
 	Namespace string `json:"namespace"`
 }
 
-// healthHandler returns a simple OK response for health checks
-func healthHandler(w http.ResponseWriter, r *http.Request) {
-	w.WriteHeader(http.StatusOK)
-	if _, err := fmt.Fprintln(w, "OK"); err != nil {
-		slog.Default().With("component", "pod-scanner").Error("error writing health response", "error", err)
+// healthHandler reports whether pod-scanner can actually do its job, which
+// means being able to reach the container runtime. It is not enough for the
+// HTTP server to be up: a pod-scanner whose containerd connection died
+// answers every SBOM request with a 500 while looking perfectly healthy, so
+// nothing surfaces the fault and the pod is never restarted.
+//
+// runtimeMgr.Healthy reconnects first where the runtime supports it, so a
+// containerd restart heals here rather than failing the probe.
+func healthHandler(runtimeMgr *runtime.Manager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !runtimeMgr.Healthy() {
+			slog.Default().With("component", "pod-scanner").Error(
+				"health check failed: container runtime unreachable",
+				"runtime", runtimeMgr.ActiveRuntime())
+			http.Error(w, "container runtime unreachable", http.StatusServiceUnavailable)
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+		if _, err := fmt.Fprintln(w, "OK"); err != nil {
+			slog.Default().With("component", "pod-scanner").Error("error writing health response", "error", err)
+		}
 	}
 }
 
@@ -136,7 +153,7 @@ func main() {
 	slog.Default().With("component", "pod-scanner").Info("using container runtime", "runtime", runtimeMgr.ActiveRuntime())
 
 	// Register HTTP endpoints
-	http.HandleFunc("/health", healthHandler)
+	http.HandleFunc("/health", healthHandler(runtimeMgr))
 	http.HandleFunc("/info", infoHandler)
 	http.HandleFunc("/sbom/", handlers.SBOMHandler(runtimeMgr))
 
