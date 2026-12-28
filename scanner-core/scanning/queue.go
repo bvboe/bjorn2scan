@@ -451,6 +451,21 @@ func (q *JobQueue) worker() {
 	}
 }
 
+// workloadGone reports whether every container referencing this image has
+// exited, which makes a scan pointless and a scan failure expected.
+//
+// On a database error it returns false: that keeps the previous behaviour of
+// attempting the scan and reporting a real failure, rather than silently
+// skipping work because a query went wrong.
+func (q *JobQueue) workloadGone(digest string) bool {
+	count, err := q.db.CountContainersForImage(digest)
+	if err != nil {
+		log.Error("error counting containers for image", "digest", digest, slog.Any("error", err))
+		return false
+	}
+	return count == 0
+}
+
 // processJob handles a single scan job
 func (q *JobQueue) processJob(job ScanJob) {
 	log := log.With("image", job.Image.Reference, "digest", job.Image.Digest)
@@ -481,6 +496,16 @@ func (q *JobQueue) processJob(job ScanJob) {
 		return
 	}
 
+	// The workload may have exited while this job sat in the queue. Scanning it
+	// would be wasted work: the image is already hidden from the console and the
+	// scan-status metric, and cleanup-orphaned-images removes it within 24h.
+	// Skipping here also keeps a genuine runtime fault visible, because that
+	// still fails loudly for images whose containers are alive.
+	if q.workloadGone(job.Image.Digest) {
+		log.Info("skipping scan, workload no longer running")
+		return
+	}
+
 	// Mark image as generating SBOM
 	if err := q.db.UpdateStatus(job.Image.Digest, database.StatusGeneratingSBOM, ""); err != nil {
 		log.Error("error updating status", slog.Any("error", err))
@@ -493,12 +518,19 @@ func (q *JobQueue) processJob(job ScanJob) {
 
 	sbomJSON, err := q.sbomRetriever(ctx, job.Image, job.NodeName, job.ContainerRuntime)
 	if err != nil {
-		log.Error("error retrieving SBOM", slog.Any("error", err))
-
-		// Determine if this is a failure or unavailability
-		// If no node scanner is available, mark as unavailable; otherwise failed
-		// For now, assume all errors are failures
+		// The pod can exit while the SBOM request is in flight - the retriever
+		// alone is allowed five minutes. Once the last container is gone the
+		// node is free to garbage-collect the image, so a failure here is the
+		// expected end of a workload that no longer exists rather than a fault.
+		// Record it as unavailable, not failed, so a real malfunction still
+		// stands out.
 		errorStatus := database.StatusSBOMFailed
+		if q.workloadGone(job.Image.Digest) {
+			log.Info("could not retrieve SBOM, workload no longer running", slog.Any("error", err))
+			errorStatus = database.StatusSBOMUnavailable
+		} else {
+			log.Error("error retrieving SBOM", slog.Any("error", err))
+		}
 
 		if updateErr := q.db.UpdateStatus(job.Image.Digest, errorStatus, err.Error()); updateErr != nil {
 			log.Error("error updating status to failed", "status", errorStatus, slog.Any("error", updateErr))

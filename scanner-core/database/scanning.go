@@ -27,6 +27,33 @@ func (db *DB) GetImageStatus(digest string) (Status, error) {
 	return Status(status), nil
 }
 
+// CountContainersForImage returns how many container instances currently
+// reference the image.
+//
+// Zero means the workload that caused us to queue this image has already
+// exited. That is normal for short-lived pods such as CronJobs: pod deletion
+// removes the container row synchronously from the informer, while the scan
+// waits its turn in the queue, which has been measured at over five minutes
+// under load. An image in that state is already hidden from the console and
+// the scan-status metric, both of which are anchored on containers, and
+// cleanup-orphaned-images deletes it within 24h. So failing to scan it is an
+// expected outcome, not a malfunction.
+func (db *DB) CountContainersForImage(digest string) (int, error) {
+	var count int
+	err := db.conn.QueryRow(`
+		SELECT COUNT(*)
+		FROM containers c
+		JOIN images i ON c.image_id = i.id
+		WHERE i.digest = ?
+	`, digest).Scan(&count)
+
+	if err != nil {
+		return 0, fmt.Errorf("failed to count containers for image: %w", err)
+	}
+
+	return count, nil
+}
+
 // GetImageScanStatusBulk returns scan status for multiple image digests in a single query.
 // Returns a map of digest -> status string. Missing digests are returned as "pending".
 func (db *DB) GetImageScanStatusBulk(digests []string) (map[string]string, error) {
